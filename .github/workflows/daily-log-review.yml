@@ -1,0 +1,130 @@
+name: Daily log review
+
+on:
+  schedule:
+    - cron: "15 13 * * *" # 13:15 UTC, after the review window closes at 13:00
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "Start, ISO time with zone (2026-12-24T13:00Z). Empty: the last complete daily window."
+      until:
+        description: "End, ISO time with zone. Give both times or none."
+
+permissions:
+  contents: read
+  id-token: write # AWS OIDC
+  issues: write
+
+concurrency:
+  group: daily-log-review
+
+defaults:
+  run:
+    shell: bash
+    working-directory: family-tree-log-review
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      # The skill reads ../family-tree, so the two repositories must be side by side.
+      - uses: actions/checkout@v7
+        with:
+          path: family-tree-log-review
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: alexrusin/family-tree
+          path: family-tree
+          persist-credentials: false
+
+      # A fixed window: a late start of the job must not cause gaps or overlaps.
+      - name: Select the time window
+        id: window
+        env:
+          SINCE: ${{ inputs.since }}
+          UNTIL: ${{ inputs.until }}
+        run: |
+          if [[ -z "$SINCE" && -z "$UNTIL" ]]; then
+            end=$(date -u -d "13:00" +%s)
+            if (( end > $(date -u +%s) )); then end=$((end - 86400)); fi
+            UNTIL=$(date -u -d "@$end" +%Y-%m-%dT%H:%MZ)
+            SINCE=$(date -u -d "@$((end - 86400))" +%Y-%m-%dT%H:%MZ)
+          elif [[ -z "$SINCE" || -z "$UNTIL" ]]; then
+            echo "Give both since and until, or none." >&2
+            exit 1
+          fi
+          echo "since=$SINCE" >> "$GITHUB_OUTPUT"
+          echo "until=$UNTIL" >> "$GITHUB_OUTPUT"
+
+      # collect.mjs uses this profile name by default.
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-west-2
+          aws-profile: alex-rusin-read-only
+
+      - name: Collect the evidence
+        timeout-minutes: 10
+        env:
+          SINCE: ${{ steps.window.outputs.since }}
+          UNTIL: ${{ steps.window.outputs.until }}
+        run: |
+          mkdir -p evidence
+          node .claude/skills/review-logs/scripts/collect.mjs \
+            --since "$SINCE" --until "$UNTIL" --out evidence > evidence/collected.txt
+
+      # Log text can come from strangers, so Claude gets no AWS access, no shell and no GitHub token.
+      - name: Delete the AWS credentials
+        if: always()
+        run: rm -rf ~/.aws
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code@2.1.358
+
+      # --restricted limits the file tools to the two repositories.
+      - name: Write the report
+        timeout-minutes: 10
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            claude -p "/review-logs unattended run, evidence is in ./evidence" \
+            --model claude-opus-5-6 \
+            --restricted \
+            --tools "Read,Grep,Glob" \
+            --permission-mode dontAsk \
+            --add-dir ../family-tree \
+            --strict-mcp-config \
+            --max-turns 40 \
+            --max-budget-usd 3 \
+            < /dev/null > evidence/report.md
+
+      - name: Publish the report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UNTIL: ${{ steps.window.outputs.until }}
+        run: |
+          cat evidence/report.md >> "$GITHUB_STEP_SUMMARY"
+          case "$(head -n 1 evidence/report.md | tr -d '\r')" in
+            "STATUS: ok") ;;
+            "STATUS: attention")
+              printf '\n\n[Workflow run](%s)\n' "$RUN_URL" >> evidence/report.md
+              gh issue create --title "Log review ${UNTIL%%T*}: attention" --body-file evidence/report.md
+              ;;
+            *)
+              echo "The report does not start with a valid STATUS line." >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Report a failed run
+        if: failure()
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh issue create --title "Log review failed on $(date -u +%F)" --body "The daily log review did not finish. See the [workflow run]($RUN_URL)."

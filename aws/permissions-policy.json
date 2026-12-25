@@ -1,0 +1,28 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadFamilyTreeLogs",
+      "Effect": "Allow",
+      "Action": ["logs:DescribeLogStreams", "logs:FilterLogEvents"],
+      "Resource": [
+        "arn:aws:logs:us-west-2:ACCOUNT_ID:log-group:/aws/ec2/family-tree-app",
+        "arn:aws:logs:us-west-2:ACCOUNT_ID:log-group:/aws/ec2/family-tree-app:*",
+        "arn:aws:logs:us-west-2:ACCOUNT_ID:log-group:/aws/codepipeline/family-tree-app",
+        "arn:aws:logs:us-west-2:ACCOUNT_ID:log-group:/aws/codepipeline/family-tree-app:*"
+      ]
+    },
+    {
+      "Sid": "ReadServerState",
+      "Effect": "Allow",
+      "Action": [
+        "logs:DescribeLogGroups",
+        "ec2:DescribeInstances",
+        "cloudwatch:GetMetricStatistics",
+        "cloudtrail:LookupEvents"
+      ],
+      "Resource": "*",
+      "Condition": { "StringEquals": { "aws:RequestedRegion": "us-west-2" } }
+    }
+  ]
+}

@@ -11,6 +11,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs, promisify } from "node:util";
+import { businessLines, findRuns, group, groupLines, healthLines, isProblem, iso, joinPageErrors, mask, previousEnd, requestLines, toRecords, versionText } from "./analyze.mjs";
 
 const { values: opt } = parseArgs({
   options: {
@@ -36,9 +37,8 @@ if (!(since < until)) {
   process.exit(2);
 }
 
-const iso = (t) => new Date(t).toISOString();
-const mask = (s) => s.replace(/[\w.+-]+@(?:[\w-]+\.)+[a-z]{2,}/gi, "<email>");
 const section = (title) => console.log(`\n## ${title}`);
+const print = (lines) => console.log(lines.join("\n"));
 
 const run = promisify(execFile);
 async function aws(...args) {
@@ -70,30 +70,6 @@ async function attempt(label, fn) {
 const getEvents = async (from, to) =>
   (await aws("logs", "filter-log-events", "--log-group-name", opt.group,
     "--start-time", String(from), "--end-time", String(to))).events ?? [];
-
-// Group lines that differ only by ids or numbers.
-function group(events) {
-  const groups = new Map();
-  for (const e of events) {
-    const line = mask(e.message).trim();
-    if (!line || /^at |^Read more: /.test(line)) continue;
-    const key = line.replace(/\b[0-9a-f]{8,}\b/gi, "#").replace(/\d+/g, "#").slice(0, 200);
-    const g = groups.get(key) ?? { n: 0, first: e.timestamp, last: e.timestamp, sample: line.slice(0, 240) };
-    g.n++;
-    g.first = Math.min(g.first, e.timestamp);
-    g.last = Math.max(g.last, e.timestamp);
-    groups.set(key, g);
-  }
-  return [...groups.values()].sort((a, b) => b.n - a.n);
-}
-const printGroups = (events, max) => {
-  const all = group(events);
-  for (const g of all.slice(0, max)) console.log(`${g.n}x  ${iso(g.first)} .. ${iso(g.last)}  ${g.sample}`);
-  if (all.length > max) console.log(`(${all.length - max} more groups, see the saved file)`);
-};
-
-// The container command runs "prisma migrate deploy" first, so this line marks each start.
-const findStarts = (events) => events.filter((e) => /Loaded Prisma config/.test(e.message));
 
 process.on("uncaughtException", (e) => {
   console.error(`FAILED: ${String(e.stderr || e.stack).trim()}`);
@@ -127,26 +103,48 @@ const save = (name, list) => {
 console.log(`window events: ${events.length}, saved in ${save("window.log", events)}`);
 console.log(`baseline events: ${base.length}, saved in ${save("baseline.log", base)}`);
 
-section("Events in the window");
-if (events.length <= 80) for (const e of events) console.log(`${iso(e.timestamp)}  ${mask(e.message).trimEnd()}`);
-else printGroups(events, 40);
+const records = joinPageErrors(toRecords(events));
+const baseRecords = joinPageErrors(toRecords(base));
+const known = new Set(group(baseRecords).map((g) => g.key));
+// Runs use both ranges: the run before a start can be older than the window.
+const runs = findRuns(toRecords([...base, ...events]));
+
+section("Errors and warnings in the window (JSON events, without api.request)");
+print(groupLines(records.filter(isProblem), 40, known));
+
+section("Plain text in the window (Prisma, Next.js and some app errors)");
+const plain = records.filter((r) => !r.json);
+if (plain.length <= 60) print(plain.length ? plain.map((r) => `${iso(r.t)}  ${mask(r.text).trimEnd()}`) : ["none"]);
+else print(groupLines(plain, 40, known));
+
+section("API requests in the window");
+print(requestLines(records));
+
+section("Business events in the window");
+print(businessLines(records, until));
+
+section("App health in the window");
+print(healthLines(runs, since, until));
+const current = runs.at(-1);
+if (current) console.log(`latest run: started ${current.start ? iso(current.start) : "before the available logs"}, ${versionText(current)}`);
 
 section(baseFrom < since ? `Baseline: ${iso(baseFrom)} .. ${iso(since)}` : "Baseline: no older logs available");
-printGroups(base, 20);
-console.log("starts:", findStarts(base).map((e) => iso(e.timestamp)).join(", ") || "none");
+print(groupLines(baseRecords.filter((r) => !r.json || isProblem(r)), 25));
+console.log(`API requests: ${requestLines(baseRecords)[0]}`);
+console.log("starts:", runs.filter((r) => r.start < since).map((r) => iso(r.start)).join(", ") || "none");
 
 section("App starts in the window");
-const starts = findStarts(events);
+const starts = runs.filter((r) => r.start >= since);
 if (!starts.length) console.log("none");
 const streams = await attempt("log streams", async () =>
   (await aws("logs", "describe-log-streams", "--log-group-name", opt.group,
     "--order-by", "LastEventTime", "--descending", "--max-items", "50")).logStreams) ?? [];
 for (const s of starts) {
-  const stream = streams.find((x) => x.logStreamName === s.logStreamName);
+  const stream = streams.find((x) => x.logStreamName === s.stream);
   const kind = !stream ? "container age unknown"
-    : s.timestamp - stream.creationTime < 10 * 60e3 ? "NEW container (deployment or recreate)"
+    : s.start - stream.creationTime < 10 * 60e3 ? "NEW container (deployment or recreate)"
     : `SAME container restarted (created ${iso(stream.creationTime)})`;
-  console.log(`${iso(s.timestamp)}  ${s.logStreamName.slice(0, 12)}  ${kind}`);
+  print([`${iso(s.start)}  ${s.stream.slice(0, 12)}  ${kind}`, ...[versionText(s), ...previousEnd(runs, s)].map((l) => `  ${l}`)]);
 }
 await attempt("pipeline log", async () => {
   const last = (await aws("logs", "describe-log-streams", "--log-group-name", opt.pipeline,
@@ -170,9 +168,9 @@ if (starts.length) {
 
   if (id) {
     for (const s of starts.slice(-3)) {
-      const from = Math.floor((s.timestamp - 30 * 60e3) / 300e3) * 300e3;
+      const from = Math.floor((s.start - 30 * 60e3) / 300e3) * 300e3;
       const to = from + 55 * 60e3;
-      section(`Server near the start at ${iso(s.timestamp)}`);
+      section(`Server near the start at ${iso(s.start)}`);
       await attempt("metrics", async () => {
         const mb = (list) => list.map((d) => ({ ...d, v: d.v / 1e6 }));
         const [cpu, disk, net, status] = await Promise.all([
