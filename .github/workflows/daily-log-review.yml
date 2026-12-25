@@ -84,7 +84,7 @@ jobs:
         run: rm -rf ~/.aws
 
       - name: Install Claude Code
-        run: npm install -g @anthropic-ai/claude-code@2.1.358
+        run: npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@2.1.358
 
       # --restricted limits the file tools to the two repositories.
       - name: Write the report
@@ -102,7 +102,11 @@ jobs:
             --strict-mcp-config \
             --max-turns 40 \
             --max-budget-usd 3 \
-            < /dev/null > evidence/report.md
+            < /dev/null > evidence/report.md || {
+              # Claude writes its error messages to stdout.
+              cat evidence/report.md >&2
+              exit 1
+            }
 
       - name: Publish the report
         env:
