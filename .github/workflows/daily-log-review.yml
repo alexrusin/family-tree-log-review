@@ -87,13 +87,14 @@ jobs:
         run: npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@2.1.358
 
       # --restricted limits the file tools to the two repositories.
+      # It also makes /review-logs unavailable, so the prompt names the skill file.
       - name: Write the report
         timeout-minutes: 10
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
-            claude -p "/review-logs unattended run, evidence is in ./evidence" \
+            claude -p "Read .claude/skills/review-logs/SKILL.md and follow it. This is an unattended run, and the evidence is in ./evidence." \
             --model claude-opus-5-6 \
             --restricted \
             --tools "Read,Grep,Glob" \
