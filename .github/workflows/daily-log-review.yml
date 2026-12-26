@@ -2,7 +2,7 @@ name: Daily log review
 
 on:
   schedule:
-    - cron: "0 10 * * *" # 10:00 Pacific, always after the review window closes at 13:00 UTC
+    - cron: "17 7 * * *" # 07:17 Pacific, always after the review window closes at 13:00 UTC
       timezone: "America/Los_Angeles"
   workflow_dispatch:
     inputs:
