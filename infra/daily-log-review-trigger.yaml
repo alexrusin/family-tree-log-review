@@ -1,0 +1,180 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Starts the "Daily log review" GitHub Actions workflow each day.
+
+Parameters:
+  GitHubToken:
+    Type: String
+    NoEcho: true
+    MinLength: 20
+    Description: Fine-grained token for this repository only, with the "Actions" write permission.
+  AlarmTopicArn:
+    Type: String
+    Description: SNS topic that receives the alarm when a call to GitHub fails.
+  LocalSchedule:
+    Type: String
+    Default: cron(17 7 * * ? *)
+    Description: Start time in the time zone below. Keep it after 13:00 UTC, when the review window closes.
+  Timezone:
+    Type: String
+    Default: America/Los_Angeles
+
+# Schedule -> event on the default bus -> DailyRule -> GitHub API.
+# Scheduler has time zones but cannot call an API destination. A rule can, but its schedules are UTC only.
+Resources:
+  DailySchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: Daily start time of the log review
+      ScheduleExpression: !Ref LocalSchedule
+      ScheduleExpressionTimezone: !Ref Timezone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: ENABLED
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default"
+        RoleArn: !GetAtt ScheduleRole.Arn
+        EventBridgeParameters:
+          Source: daily-log-review
+          DetailType: Start workflow
+        Input: "{}"
+        RetryPolicy:
+          MaximumRetryAttempts: 5
+          MaximumEventAgeInSeconds: 3600
+        DeadLetterConfig:
+          Arn: !GetAtt FailedCalls.Arn
+
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default"
+      Policies:
+        - PolicyName: send-start-event
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default"
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt FailedCalls.Arn
+
+  GitHubConnection:
+    Type: AWS::Events::Connection
+    Properties:
+      Description: GitHub API token for the daily log review
+      AuthorizationType: API_KEY
+      AuthParameters:
+        ApiKeyAuthParameters:
+          ApiKeyName: Authorization
+          ApiKeyValue: !Sub "Bearer ${GitHubToken}"
+
+  StartWorkflow:
+    Type: AWS::Events::ApiDestination
+    Properties:
+      ConnectionArn: !GetAtt GitHubConnection.Arn
+      HttpMethod: POST
+      InvocationEndpoint: https://api.github.com/repos/alexrusin/family-tree-log-review/actions/workflows/daily-log-review.yml/dispatches
+      InvocationRateLimitPerSecond: 1
+
+  InvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}"
+      Policies:
+        - PolicyName: invoke-api-destination
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: events:InvokeApiDestination
+                Resource: !GetAtt StartWorkflow.Arn
+
+  FailedCalls:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  FailedCallsPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref FailedCalls
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt FailedCalls.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt DailyRule.Arn
+
+  DailyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Ref AWS::StackName # InvokeRole trusts this name
+      Description: Starts the daily log review in GitHub Actions
+      EventPattern:
+        source:
+          - daily-log-review
+        detail-type:
+          - Start workflow
+      State: ENABLED
+      Targets:
+        - Id: github-workflow
+          Arn: !GetAtt StartWorkflow.Arn
+          RoleArn: !GetAtt InvokeRole.Arn
+          Input: '{"ref":"main"}'
+          RetryPolicy:
+            MaximumRetryAttempts: 5
+            MaximumEventAgeInSeconds: 3600
+          DeadLetterConfig:
+            Arn: !GetAtt FailedCalls.Arn
+
+  # Stays in ALARM until the message is deleted from the queue.
+  FailedCallAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: EventBridge could not start the daily log review. Read the message in the FailedCalls queue for the cause.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt FailedCalls.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopicArn
+
+Outputs:
+  FailedCallsQueueUrl:
+    Value: !Ref FailedCalls
